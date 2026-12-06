@@ -963,6 +963,200 @@ def _load_aot_exports(library_path, kernel_name):
     return library, function, enter, leave
 
 
+def _is_metax_triton_aot() -> bool:
+    import importlib.util
+
+    if importlib.util.find_spec("triton.backends.nvidia") is not None:
+        return False
+    return (
+        importlib.util.find_spec("triton.backends.metax") is not None
+        or bool(os.environ.get("MACA_PATH"))
+    )
+
+
+def _metax_triton_aot_compile(
+    source: Path,
+    *,
+    kernel_name: str,
+    signature: str,
+    grid: str,
+    num_warps: int,
+    num_stages: int,
+    out_name: str,
+    out_path: Path,
+) -> None:
+    """Compile a Triton kernel into AOT C/H sources using MetaX MACA Triton."""
+    import binascii
+    import hashlib
+    import importlib.util
+
+    import triton
+    from triton.compiler.code_generator import kernel_suffix
+
+    def _ty_to_cpp(ty: str) -> str:
+        if ty.startswith("*"):
+            return "CUdeviceptr"
+        return {
+            "i1": "int32_t",
+            "i8": "int8_t",
+            "i16": "int16_t",
+            "i32": "int32_t",
+            "i64": "int64_t",
+            "u1": "uint32_t",
+            "u8": "uint8_t",
+            "u16": "uint16_t",
+            "u32": "uint32_t",
+            "u64": "uint64_t",
+            "fp16": "float",
+            "bf16": "float",
+            "fp32": "float",
+            "f32": "float",
+            "fp64": "double",
+        }[ty]
+
+    spec = importlib.util.spec_from_file_location(source.stem, source)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.path.insert(0, str(source.parent))
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        if sys.path and sys.path[0] == str(source.parent):
+            sys.path.pop(0)
+    kernel = getattr(mod, kernel_name)
+    grid_parts = grid.split(",")
+    assert len(grid_parts) == 3
+
+    sig_items = [s.strip(" ") for s in signature.split(",")]
+    meta_sig = f"warps{num_warps}xstages{num_stages}"
+    sig_hash = hashlib.sha256(" ".join(sig_items + [meta_sig]).encode()).hexdigest()[:8]
+
+    def _constexpr(s: str):
+        try:
+            return int(s)
+        except ValueError:
+            pass
+        try:
+            return float(s)
+        except ValueError:
+            pass
+        return None
+
+    hints = {
+        i: _constexpr(s.split(":")[1])
+        for i, s in enumerate(sig_items)
+        if ":" in s
+    }
+    hints = {k: v for k, v in hints.items() if v is not None}
+    constants = {i: _constexpr(s) for i, s in enumerate(sig_items)}
+    constants = {k: v for k, v in constants.items() if v is not None}
+    sig_map = {
+        i: s.split(":")[0] for i, s in enumerate(sig_items) if i not in constants
+    }
+    const_sig = "x".join(str(v) for v in constants.values())
+    doc_string = [f"{kernel.arg_names[i]}={constants[i]}" for i in constants]
+    doc_string += [f"num_warps={num_warps}", f"num_stages={num_stages}"]
+
+    divisible_by_16 = [i for i, h in hints.items() if h == 16]
+    equal_to_1 = [i for i, h in hints.items() if h == 1]
+    attrs = triton.compiler.AttrsDescriptor(
+        divisible_by_16=divisible_by_16, equal_to_1=equal_to_1
+    )
+    for i in equal_to_1:
+        constants[i] = 1
+    ast_sig_map = {i: t for i, t in sig_map.items() if i not in equal_to_1}
+    ast_src = triton.compiler.ASTSource(
+        fn=kernel, constants=constants, signature=ast_sig_map, attrs=attrs
+    )
+    ccinfo = triton.compile(
+        ast_src, options={"num_warps": num_warps, "num_stages": num_stages}
+    )
+
+    arg_names = []
+    arg_types = []
+    for i in sig_map:
+        if i not in equal_to_1:
+            arg_names.append(kernel.arg_names[i])
+            arg_types.append(sig_map[i])
+
+    suffix = kernel_suffix(sig_map.values(), attrs)
+    func_name = "_".join([out_name, sig_hash, suffix])
+    bin_bytes = ccinfo.asm.get("mcfatbin") or ccinfo.asm.get("cubin")
+    if not bin_bytes:
+        raise RuntimeError(
+            f"MetaX Triton compilation produced no binary (keys={list(ccinfo.asm.keys())})."
+        )
+    hex_str = binascii.hexlify(bin_bytes).decode("ascii")
+    bin_data = ", ".join(
+        f"0x{hex_str[idx:idx + 2]}" for idx in range(0, len(hex_str), 2)
+    )
+    warp_size = getattr(ccinfo.metadata, "warp_size", 64) or 64
+    shared = getattr(ccinfo.metadata, "shared", 0)
+    c_sig = ", ".join(f"{_ty_to_cpp(ty)} {n}" for n, ty in zip(arg_names, arg_types))
+    full_sig = ", ".join(
+        f"{_ty_to_cpp(sig_map[i])} {kernel.arg_names[i]}" for i in sig_map
+    )
+    arg_ptrs = ", ".join(f"&{n}" for n in arg_names)
+    algo_info = "_".join([const_sig, meta_sig])
+
+    header_src = (
+        "#ifndef TT_KERNEL_INCLUDES\n"
+        "#define TT_KERNEL_INCLUDES\n\n"
+        "#include <cuda.h>\n"
+        "#include <inttypes.h>\n"
+        "#include <stdint.h>\n"
+        "#include <stdio.h>\n\n"
+        "#endif\n\n"
+        f"void unload_{func_name}(void);\n"
+        f"void load_{func_name}(void);\n"
+        f"// tt-linker: {func_name}:{full_sig}:{algo_info}\n"
+        f"CUresult {func_name}(CUstream stream, {c_sig});\n"
+    )
+    c_src = (
+        "/* clang-format off */\n"
+        "#include <stdio.h>\n"
+        "#include <stdlib.h>\n"
+        "#include <stdint.h>\n"
+        "#include <inttypes.h>\n"
+        "#include <string.h>\n"
+        "#include <cuda.h>\n\n"
+        "#define CUDA_CHECK(ans) { gpuAssert((ans), __FILE__, __LINE__); }\n"
+        "static inline void gpuAssert(CUresult code, const char *file, int line) {\n"
+        "  if (code != CUDA_SUCCESS) {\n"
+        "    const char *str = \"unknown\";\n"
+        "    cuGetErrorString(code, &str);\n"
+        "    fprintf(stderr, \"Triton Error [MACA]: %s (%s:%d)\\n\", str ? str : \"unknown\", file, line);\n"
+        "    exit(code);\n"
+        "  }\n"
+        "}\n\n"
+        f"#define CUBIN_NAME {func_name}_cubin\n"
+        f"CUmodule {func_name}_mod = NULL;\n"
+        f"CUfunction {func_name}_func = NULL;\n"
+        f"unsigned char CUBIN_NAME[{len(bin_bytes)}] = {{ {bin_data} }};\n\n"
+        f"void unload_{func_name}(void) {{\n"
+        f"  if ({func_name}_mod != NULL) {{ cuModuleUnload({func_name}_mod); }}\n"
+        "}\n\n"
+        f"void load_{func_name}() {{\n"
+        "  void *bin = (void *)&CUBIN_NAME;\n"
+        f"  CUDA_CHECK(cuModuleLoadData(&{func_name}_mod, bin));\n"
+        f"  CUDA_CHECK(cuModuleGetFunction(&{func_name}_func, {func_name}_mod, \"{kernel_name}\"));\n"
+        "}\n\n"
+        f"/* {doc_string} */\n"
+        f"CUresult {func_name}(CUstream stream, {c_sig}) {{\n"
+        f"  if ({func_name}_func == NULL) load_{func_name}();\n"
+        f"  unsigned int gX = {grid_parts[0]};\n"
+        f"  unsigned int gY = {grid_parts[1]};\n"
+        f"  unsigned int gZ = {grid_parts[2]};\n"
+        f"  void *args[{len(arg_names)}] = {{ {arg_ptrs} }};\n"
+        "  if (gX * gY * gZ > 0)\n"
+        f"    return cuLaunchKernel({func_name}_func, gX, gY, gZ, {num_warps} * {warp_size}, 1, 1, {shared}, stream, args, NULL);\n"
+        "  return CUDA_SUCCESS;\n"
+        "}\n"
+    )
+    out_path.with_suffix(f".{sig_hash}_{suffix}.h").write_text(header_src, encoding="utf-8")
+    out_path.with_suffix(f".{sig_hash}_{suffix}.c").write_text(c_src, encoding="utf-8")
+
+
 def _compile_aot_library(compilation, source: Path, library: Path) -> None:
     _ensure_c_compiler()
     artifact = compilation.artifact
@@ -974,35 +1168,55 @@ def _compile_aot_library(compilation, source: Path, library: Path) -> None:
     environment = os.environ.copy()
     TRITON_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     environment["TRITON_CACHE_DIR"] = str(TRITON_CACHE_DIR)
+    use_metax = _is_metax_triton_aot()
+
+    signatures = [signature]
+    if os.environ.get("NINETOOTHED_DISABLE_AOT_ALIGNED_FAST_PATH", "0") != "1":
+        aligned_sig = _compile_aligned_signature(compilation, source)
+        if aligned_sig != signature:
+            signatures.append(aligned_sig)
 
     with tempfile.TemporaryDirectory(dir=library.parent) as temporary_dir:
         temporary = Path(temporary_dir)
         compiled = temporary / "compiled"
         linked = temporary / "linked"
-        subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "triton.tools.compile",
-                str(source),
-                "--kernel-name",
-                kernel_name,
-                "--signature",
-                signature,
-                "--grid",
-                grid,
-                "--num-warps",
-                str(num_warps),
-                "--num-stages",
-                str(num_stages),
-                "--out-name",
-                kernel_name,
-                "--out-path",
-                str(compiled),
-            ],
-            check=True,
-            env=environment,
-        )
+        for sig in signatures:
+            if use_metax:
+                _metax_triton_aot_compile(
+                    source,
+                    kernel_name=kernel_name,
+                    signature=sig,
+                    grid=grid,
+                    num_warps=num_warps,
+                    num_stages=num_stages,
+                    out_name=kernel_name,
+                    out_path=compiled,
+                )
+            else:
+                subprocess.run(
+                    [
+                        sys.executable,
+                        "-m",
+                        "triton.tools.compile",
+                        str(source),
+                        "--kernel-name",
+                        kernel_name,
+                        "--signature",
+                        sig,
+                        "--grid",
+                        grid,
+                        "--num-warps",
+                        str(num_warps),
+                        "--num-stages",
+                        str(num_stages),
+                        "--out-name",
+                        kernel_name,
+                        "--out-path",
+                        str(compiled),
+                    ],
+                    check=True,
+                    env=environment,
+                )
         headers = tuple(temporary.glob("compiled.*.h"))
         sources = tuple(temporary.glob("compiled.*.c"))
 
@@ -1010,7 +1224,11 @@ def _compile_aot_library(compilation, source: Path, library: Path) -> None:
             raise RuntimeError("Triton AOT compiler did not produce C artifacts.")
 
         kernel_names = _triton_aot_kernel_names(sources)
-        context_guard = temporary / "ninetoothed_triton_context_guard.cu"
+        context_guard = temporary / (
+            "ninetoothed_triton_context_guard.cpp"
+            if use_metax
+            else "ninetoothed_triton_context_guard.cu"
+        )
         context_guard.write_text(
             _triton_context_guard_source(kernel_names),
             encoding="utf-8",
@@ -1029,29 +1247,69 @@ def _compile_aot_library(compilation, source: Path, library: Path) -> None:
             env=environment,
         )
         output = temporary / library.name
-        subprocess.run(
-            [
-                find_nvcc(),
-                "-shared",
-                "-std=c++17",
-                "-Xcompiler",
-                "-fPIC",
-                "-Xcompiler",
-                "-pthread",
-                "-O3",
-                *(str(path) for path in sources),
-                str(linked.with_suffix(".c")),
-                str(context_guard),
-                "-lcuda",
-                "-Xlinker",
-                "-z",
-                "-Xlinker",
-                "defs",
-                "-o",
-                str(output),
-            ],
-            check=True,
-        )
+        if use_metax:
+            maca_path = os.environ.get("MACA_PATH", "/opt/maca")
+            cc = os.environ.get("HOST_CC", "gcc")
+            cxx = os.environ.get("HOST_CXX", "g++")
+            inc_flags = [
+                f"-I{maca_path}/tools/cu-bridge/include",
+                f"-I{maca_path}/include",
+                f"-I{maca_path}/include/mcr",
+                f"-I{maca_path}/include/common",
+            ]
+            c_objs = []
+            for idx, c_src in enumerate((*sources, linked.with_suffix(".c"))):
+                obj = temporary / f"triton_c_{idx}.o"
+                subprocess.run(
+                    [cc, "-c", "-fPIC", "-O3", *inc_flags, str(c_src), "-o", str(obj)],
+                    check=True,
+                )
+                c_objs.append(str(obj))
+            subprocess.run(
+                [
+                    cxx,
+                    "-shared",
+                    "-std=c++17",
+                    "-fPIC",
+                    "-pthread",
+                    "-O3",
+                    *inc_flags,
+                    *c_objs,
+                    str(context_guard),
+                    f"-L{maca_path}/lib",
+                    f"-Wl,-rpath,{maca_path}/lib",
+                    "-lruntime_cu",
+                    "-lmcruntime",
+                    "-Wl,-z,defs",
+                    "-o",
+                    str(output),
+                ],
+                check=True,
+            )
+        else:
+            subprocess.run(
+                [
+                    find_nvcc(),
+                    "-shared",
+                    "-std=c++17",
+                    "-Xcompiler",
+                    "-fPIC",
+                    "-Xcompiler",
+                    "-pthread",
+                    "-O3",
+                    *(str(path) for path in sources),
+                    str(linked.with_suffix(".c")),
+                    str(context_guard),
+                    "-lcuda",
+                    "-Xlinker",
+                    "-z",
+                    "-Xlinker",
+                    "defs",
+                    "-o",
+                    str(output),
+                ],
+                check=True,
+            )
         os.replace(output, library)
         _write_cpp_sources(compilation, sources, linked, context_guard, library)
 
@@ -1060,14 +1318,18 @@ def _write_cpp_sources(compilation, sources, linked, context_guard, library):
     name = compilation.artifact.kernel_name
     enter = f"{name}_triton_enter"
     leave = f"{name}_triton_leave"
-    files = {
-        f"{name}.triton.{path.stem}.cpp": (
+    files = {}
+    for idx, path in enumerate(sorted(sources, key=lambda p: p.name)):
+        files[f"{name}.triton.compiled.{idx}.cpp"] = (
             '#include <cstdlib>\n#include <cuda.h>\nextern "C" {\n'
             + path.read_text(encoding="utf-8")
             + "\n}\n"
         )
-        for path in (*sources, linked.with_suffix(".c"))
-    }
+    files[f"{name}.triton.linked.cpp"] = (
+        '#include <cstdlib>\n#include <cuda.h>\nextern "C" {\n'
+        + linked.with_suffix(".c").read_text(encoding="utf-8")
+        + "\n}\n"
+    )
     guard = context_guard.read_text(encoding="utf-8")
     guard = guard.replace("ninetoothed_triton_enter", enter)
     guard = guard.replace("ninetoothed_triton_leave", leave)
@@ -1192,6 +1454,7 @@ def _triton_context_guard_source(kernel_names: tuple[str, ...]) -> str:
 
     return f"""#include <array>
 #include <cuda.h>
+#include <cuda_runtime.h>
 #include <mutex>
 #include <unordered_map>
 
@@ -1212,6 +1475,11 @@ extern "C" CUresult ninetoothed_triton_enter(void) {{
 
     CUcontext context = nullptr;
     CUresult result = cuCtxGetCurrent(&context);
+
+    if (result != CUDA_SUCCESS || context == nullptr) {{
+        cudaFree(nullptr);
+        result = cuCtxGetCurrent(&context);
+    }}
 
     if (result != CUDA_SUCCESS) {{
         launch_mutex.unlock();
@@ -1263,6 +1531,95 @@ def _compile_signature(compilation) -> str:
                 raise ValueError(f"Triton AOT requires a value for `{binding.name}`.")
 
             values.append(str(binding.value))
+        else:
+            values.append("i64")
+
+    private_meta = _private_meta_values(compilation)
+    values.extend(
+        str(private_meta[name])
+        for name in dict(compilation.artifact.metadata.get("layout_transfer", {})).get(
+            "private_meta_parameters", ()
+        )
+    )
+    values.append(str(_compile_block(compilation)))
+
+    return ",".join(values)
+
+
+def _compile_aligned_signature(compilation, source: Path) -> str:
+    """Build a contiguous/16-aligned fast-path Triton AOT signature.
+
+    Vectorized tensors (those whose innermost stride is indexed by
+    ``tl.arange(0, N)`` with ``N >= 16`` in the emitted kernel) receive ``:16``
+    on pointers, outer strides, and innermost size, and ``:1`` on innermost
+    stride. Scalar-indexed tensors are left unspecialized so dynamic outer dims
+    (e.g. chunk count) never miss the fast path. ``triton.tools.link`` emits a
+    runtime guard that dispatches to this variant and falls back to the general
+    signature otherwise.
+    """
+    specs = {spec.name: spec for spec in compilation.kernel.tensors}
+    src_text = source.read_text(encoding="utf-8")
+
+    max_stride_dim: dict[str, int] = {}
+    for binding in compilation.launch_abi.kernel_args:
+        if (
+            binding.kind == "stride"
+            and binding.source is not None
+            and binding.dim is not None
+        ):
+            max_stride_dim[binding.source] = max(
+                max_stride_dim.get(binding.source, -1), binding.dim
+            )
+
+    has_vector_index = "tl.arange(0, BLOCK)" in src_text
+    vectorized_sources: set[str] = set()
+    for binding in compilation.launch_abi.kernel_args:
+        if binding.kind != "stride" or binding.source not in max_stride_dim:
+            continue
+        if binding.dim != max_stride_dim[binding.source]:
+            continue
+        pattern = (
+            rf"tl\.arange\(0,\s*(\d+)\)[^+\n]{{0,32}}\*\s*"
+            rf"{re.escape(binding.name)}\b"
+        )
+        matched = False
+        for match in re.finditer(pattern, src_text):
+            if int(match.group(1)) >= 16:
+                matched = True
+                break
+        if not matched and has_vector_index:
+            idx_pattern = (
+                rf"\b(?:index|offsets)\b[^+\n]{{0,32}}\*\s*"
+                rf"{re.escape(binding.name)}\b"
+            )
+            if re.search(idx_pattern, src_text):
+                matched = True
+        if matched:
+            vectorized_sources.add(binding.source)
+
+    values = []
+    for binding in compilation.launch_abi.kernel_args:
+        if binding.kind in {"tensor", "jagged_values", "jagged_offsets"}:
+            ty = f"*{_triton_dtype(specs[binding.source].dtype)}"
+            if binding.source in vectorized_sources:
+                ty += ":16"
+            values.append(ty)
+        elif binding.kind == "scalar":
+            values.append(_triton_scalar_dtype(specs[binding.source].dtype))
+        elif binding.kind in {"constexpr", "meta"}:
+            if binding.value is None:
+                raise ValueError(f"Triton AOT requires a value for `{binding.name}`.")
+            values.append(str(binding.value))
+        elif binding.kind == "stride" and binding.source in vectorized_sources:
+            if binding.dim == max_stride_dim[binding.source]:
+                values.append("i64:1")
+            else:
+                values.append("i64:16")
+        elif binding.kind == "shape" and binding.source in vectorized_sources:
+            if binding.dim == max_stride_dim[binding.source]:
+                values.append("i64:16")
+            else:
+                values.append("i64")
         else:
             values.append("i64")
 

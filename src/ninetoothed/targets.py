@@ -570,13 +570,41 @@ def create_default_platform_registry() -> PlatformRegistry:
             metadata={"triton_dot_operand_coercions": {"float32": "float16"}},
         ),
         PlatformProfile(
+            name="metax-c500",
+            accelerator_vendor="metax",
+            accelerator_name="c500",
+            compute_arch="c500",
+            device_types=("cuda",),
+            backend_modes={
+                Target.TRITON.value: frozenset(("jit", "aot")),
+                Target.CUDA.value: frozenset(("jit",)),
+            },
+            backend_unsupported_capabilities={
+                Target.CUDA.value: frozenset({"dtype.fp8"})
+            },
+            constraints={
+                "compiler_options": {
+                    "triton": {
+                        "max_num_configs": 8,
+                        "num_stages": (1, 2),
+                    }
+                }
+            },
+            metadata={
+                "cuda": {
+                    "arch": "native",
+                    "wmma": False,
+                }
+            },
+        ),
+        PlatformProfile(
             name="metax-c550",
             accelerator_vendor="metax",
             accelerator_name="c550",
             compute_arch="c550",
             device_types=("cuda",),
             backend_modes={
-                Target.TRITON.value: frozenset(("jit",)),
+                Target.TRITON.value: frozenset(("jit", "aot")),
                 Target.CUDA.value: frozenset(("jit",)),
             },
             backend_unsupported_capabilities={
